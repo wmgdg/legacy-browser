@@ -1,1 +1,129 @@
+name: Build Modern Browser (Android 2.3 / API 10)
 
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: r15c
+  BUILD_TOOLS: 28.0.3
+  MBEDTLS_TAG: v3.6.2
+  LITEHTML_TAG: v0.8
+
+jobs:
+  build:
+    # NDK r15c's clang needs libtinfo.so.5, which Ubuntu 24.04 (ubuntu-latest) no longer ships.
+    # ubuntu-22.04 is the same Ubuntu family and still provides it.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------- toolchain
+      - name: JDK 17 (only for the modern sdkmanager)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK (build-tools + android-10 android.jar)
+        run: |
+          set -euo pipefail
+          export SDK="$HOME/android-sdk"
+          mkdir -p "$SDK/cmdline-tools" "$RUNNER_TEMP/dl"
+          curl -fsSL -o "$RUNNER_TEMP/dl/cmdtools.zip" \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q "$RUNNER_TEMP/dl/cmdtools.zip" -d "$RUNNER_TEMP/dl/cmdtools"
+          mv "$RUNNER_TEMP/dl/cmdtools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" \
+            "build-tools;${BUILD_TOOLS}" "platforms;android-10"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "BT=$SDK/build-tools/${BUILD_TOOLS}" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$SDK/platforms/android-10/android.jar" >> "$GITHUB_ENV"
+
+      - name: JDK 8 (javac -source/-target 1.6, dx, jarsigner)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Android NDK r15c
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libtinfo5 libncurses5 || true
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5 ] && [ ! -e /lib/x86_64-linux-gnu/libtinfo.so.5 ]; then
+            sudo ln -s /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
+          fi
+          curl -fsSL -o "$RUNNER_TEMP/dl/ndk.zip" \
+            "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux-x86_64.zip"
+          unzip -q "$RUNNER_TEMP/dl/ndk.zip" -d "$HOME"
+          echo "NDK=$HOME/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------- third-party sources + CA bundle
+      - name: Fetch mbedTLS, litehtml (with gumbo-parser) and cacert.pem
+        run: |
+          set -euo pipefail
+          mkdir -p jni/third_party assets
+          git clone --depth 1 --branch "$MBEDTLS_TAG"  https://github.com/Mbed-TLS/mbedtls.git   jni/third_party/mbedtls
+          git clone --depth 1 --branch "$LITEHTML_TAG" https://github.com/litehtml/litehtml.git  jni/third_party/litehtml
+          curl -fsSL -o assets/cacert.pem https://curl.se/ca/cacert.pem
+          grep -c "BEGIN CERTIFICATE" assets/cacert.pem
+
+      # -------------------------------------------------------------------- native
+      - name: Build libmodernbrowser.so (ndk-build, android-10, armeabi-v7a, c++_static)
+        run: |
+          set -euo pipefail
+          "$NDK/ndk-build" -j"$(nproc)" \
+            NDK_PROJECT_PATH="$PWD" \
+            APP_BUILD_SCRIPT="$PWD/jni/Android.mk" \
+            NDK_APPLICATION_MK="$PWD/jni/Application.mk" \
+            NDK_LIBS_OUT="$PWD/libs" \
+            NDK_OUT="$PWD/obj"
+          ls -l libs/armeabi-v7a/libmodernbrowser.so
+
+      # ----------------------------------------------------------------------- APK
+      - name: Package APK (aapt + javac 1.6 + dx)
+        run: |
+          set -euo pipefail
+          mkdir -p build/classes build/gen
+          # resources, assets, R.java
+          "$BT/aapt" package -f -m -J build/gen -M AndroidManifest.xml -S res -A assets \
+            -I "$ANDROID_JAR" -F build/resources.ap_
+          # Java 1.6 bytecode
+          javac -source 1.6 -target 1.6 -encoding UTF-8 -Xlint:-options \
+            -bootclasspath "$ANDROID_JAR" -d build/classes \
+            $(find build/gen src -name '*.java')
+          # Dalvik bytecode
+          "$BT/dx" --dex --output=build/classes.dex build/classes
+          # assemble
+          cp build/resources.ap_ build/app-unsigned.apk
+          mkdir -p build/stage/lib/armeabi-v7a
+          cp build/classes.dex build/stage/classes.dex
+          cp libs/armeabi-v7a/libmodernbrowser.so build/stage/lib/armeabi-v7a/
+          (cd build/stage && "$BT/aapt" add ../app-unsigned.apk classes.dex lib/armeabi-v7a/libmodernbrowser.so)
+          unzip -l build/app-unsigned.apk
+
+      - name: Sign (v1 JAR signature, SHA1withRSA) and zipalign
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -keystore build/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          jarsigner -keystore build/debug.keystore -storepass android -keypass android \
+            -sigalg SHA1withRSA -digestalg SHA1 build/app-unsigned.apk androiddebugkey
+          jarsigner -verify build/app-unsigned.apk
+          "$BT/zipalign" -f -p 4 build/app-unsigned.apk build/modernbrowser.apk
+          "$BT/zipalign" -c -p 4 build/modernbrowser.apk
+          ls -l build/modernbrowser.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: modernbrowser-apk
+          path: build/modernbrowser.apk
+          if-no-files-found: error
