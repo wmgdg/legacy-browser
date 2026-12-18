@@ -64,6 +64,16 @@ static const char* const kUserAgent =
     "Mozilla/5.0 (Linux; U; Android 2.3.5; ja-jp) AppleWebKit/533.1 "
     "(KHTML, like Gecko) Version/4.0 Mobile Safari/533.1 ModernBrowser/1.0";
 
+// Lowest-priority defaults so that form controls get a visible size (litehtml draws them as empty boxes).
+static const char* const kFormCss =
+    "input{display:inline-block;width:12em;height:1.5em;border:1px solid #888;background:#fff;padding:2px;margin:2px;vertical-align:middle}"
+    "input[type=checkbox],input[type=radio]{width:14px;height:14px;padding:0}"
+    "input[type=hidden]{display:none}"
+    "input[type=submit],input[type=button],input[type=reset]{width:auto;min-width:5em;background:#ddd}"
+    "button{display:inline-block;padding:3px 8px;background:#ddd;border:1px solid #888;margin:2px}"
+    "textarea{display:block;width:90%;height:6em;border:1px solid #888;background:#fff;padding:2px;margin:2px}"
+    "select{display:inline-block;min-width:6em;height:1.5em;border:1px solid #888;background:#fff;margin:2px}";
+
 static const char* const kUserCss =
     "img{max-width:100%}"
     "pre{white-space:pre-wrap;word-wrap:break-word}";
@@ -799,19 +809,25 @@ static bool inflate_body(const std::string& in, bool gz, size_t maxout, std::str
 }
 
 static bool http_once(const Url& u, const char* accept, size_t maxbody, const ProgFn& prog,
-                      Resp& rs, std::string& err) {
+                      Resp& rs, std::string& err, const std::string& method, const std::string& postBody) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (cancelled()) { err = "cancelled"; return false; }
     err.clear();
     bool reused = g_conn.open && g_conn.tls == u.tls && g_conn.host == u.host && g_conn.port == u.port;
     if (!reused && !conn_open_new(g_conn, u, err)) return false;
 
-    std::string req = "GET " + u.path + " HTTP/1.1\r\nHost: " + u.hostheader + "\r\nUser-Agent: " +
+    std::string req = method + " " + u.path + " HTTP/1.1\r\nHost: " + u.hostheader + "\r\nUser-Agent: " +
                       kUserAgent + "\r\nAccept: " + accept +
                       "\r\nAccept-Language: ja,en;q=0.8\r\nAccept-Encoding: gzip\r\n";
     std::string ck = cookie_header(u.host, u.path, u.tls);
     if (!ck.empty()) req += "Cookie: " + ck + "\r\n";
+    if (method == "POST") {
+      char cl[32];
+      snprintf(cl, sizeof cl, "%u", (unsigned)postBody.size());
+      req += std::string("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ") + cl + "\r\n";
+    }
     req += "Connection: keep-alive\r\n\r\n";
+    if (method == "POST") req += postBody;
 
     if (!conn_write(g_conn, req, err)) {
       conn_close(g_conn);
@@ -889,16 +905,20 @@ static bool http_once(const Url& u, const char* accept, size_t maxbody, const Pr
 }
 
 static bool http_get(std::string url, const char* accept, size_t maxbody, const ProgFn& prog,
-                     Resp& out, std::string& err) {
+                     Resp& out, std::string& err, std::string method = "GET", std::string postBody = "") {
   for (int hop = 0; hop <= 10; ++hop) {
     if (cancelled()) { err = "cancelled"; return false; }
     Url u;
     if (!parse_url(url, u)) { err = "Unsupported or invalid URL: " + url; return false; }
     Resp r;
-    if (!http_once(u, accept, maxbody, prog, r, err)) return false;
+    if (!http_once(u, accept, maxbody, prog, r, err, method, postBody)) return false;
     if (r.status >= 301 && r.status <= 308 && r.status != 304 && r.status != 306) {
       std::string loc = r.header("location");
-      if (!loc.empty()) { url = resolve_url(url, loc); continue; }
+      if (!loc.empty()) {
+        url = resolve_url(url, loc);
+        if (r.status == 301 || r.status == 302 || r.status == 303) { method = "GET"; postBody.clear(); }
+        continue;
+      }
     }
     out = r;
     out.url = url;
@@ -946,6 +966,151 @@ struct ImageEntry {
   ImageEntry() : w(0), h(0) {}
 };
 
+
+// ============================================================================
+//  Small text helpers: url-encoding, CSS variables, frameset handling
+// ============================================================================
+
+static std::string url_encode(const std::string& s) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string o;
+  for (size_t i = 0; i < s.size(); ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+    else if (c == ' ') o += '+';
+    else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+  }
+  return o;
+}
+
+// litehtml has no support for CSS custom properties. Resolve var(--x) textually.
+typedef std::map<std::string, std::string> VarMap;
+
+static void css_collect_vars(const std::string& css, VarMap& vars) {
+  size_t i = 0;
+  while ((i = css.find("--", i)) != std::string::npos) {
+    if (i > 0) {
+      char pc = css[i - 1];
+      if (!(pc == ' ' || pc == '{' || pc == ';' || pc == '\n' || pc == '\t' || pc == '\r')) { i += 2; continue; }
+    }
+    size_t c = css.find(':', i);
+    if (c == std::string::npos) break;
+    std::string name = trim(css.substr(i, c - i));
+    bool ok = name.size() > 2;
+    for (size_t k = 0; k < name.size() && ok; ++k)
+      if (!(isalnum((unsigned char)name[k]) || name[k] == '-' || name[k] == '_')) ok = false;
+    int depth = 0;
+    size_t e = c + 1;
+    for (; e < css.size(); ++e) {
+      if (css[e] == '(') ++depth;
+      else if (css[e] == ')') --depth;
+      else if (depth <= 0 && (css[e] == ';' || css[e] == '}')) break;
+    }
+    if (ok) {
+      std::string val = trim(css.substr(c + 1, e - c - 1));
+      size_t imp = val.find("!important");
+      if (imp != std::string::npos) val = trim(val.substr(0, imp));
+      if (!val.empty() && !vars.count(name)) vars[name] = val;
+    }
+    i = e;
+  }
+}
+
+static std::string css_apply_vars(std::string css, const VarMap& vars) {
+  for (int pass = 0; pass < 4; ++pass) {
+    size_t i = 0;
+    bool changed = false;
+    while ((i = css.find("var(", i)) != std::string::npos) {
+      if (i > 0 && (isalnum((unsigned char)css[i - 1]) || css[i - 1] == '-' || css[i - 1] == '_')) { i += 4; continue; }
+      int depth = 0;
+      size_t j = i + 3;
+      for (; j < css.size(); ++j) {
+        if (css[j] == '(') ++depth;
+        else if (css[j] == ')') { if (--depth == 0) break; }
+      }
+      if (j >= css.size()) break;
+      std::string inner = css.substr(i + 4, j - (i + 4));
+      size_t comma = inner.find(',');
+      std::string name = trim(comma == std::string::npos ? inner : inner.substr(0, comma));
+      std::string fb = comma == std::string::npos ? std::string() : trim(inner.substr(comma + 1));
+      VarMap::const_iterator it = vars.find(name);
+      std::string rep = it != vars.end() ? it->second : fb;
+      css.replace(i, j - i + 1, rep);
+      i += rep.size();
+      changed = true;
+    }
+    if (!changed) break;
+  }
+  return css;
+}
+
+static void html_collect_vars(const std::string& html, VarMap& vars) {
+  std::string lo = lower(html);
+  size_t i = 0;
+  while ((i = lo.find("<style", i)) != std::string::npos) {
+    size_t gt = lo.find('>', i);
+    if (gt == std::string::npos) break;
+    size_t end = lo.find("</style", gt);
+    if (end == std::string::npos) end = html.size();
+    css_collect_vars(html.substr(gt + 1, end - gt - 1), vars);
+    i = end;
+  }
+}
+
+static std::string tag_attr(const std::string& tag, const std::string& tagLower, const char* name) {
+  std::string key = std::string(name);
+  size_t i = 0;
+  while ((i = tagLower.find(key, i)) != std::string::npos) {
+    bool left = i > 0 && (tagLower[i - 1] == ' ' || tagLower[i - 1] == '\t' || tagLower[i - 1] == '\n' || tagLower[i - 1] == '"' || tagLower[i - 1] == '\'');
+    size_t k = i + key.size();
+    while (k < tagLower.size() && tagLower[k] == ' ') ++k;
+    if (left && k < tagLower.size() && tagLower[k] == '=') {
+      ++k;
+      while (k < tag.size() && tag[k] == ' ') ++k;
+      if (k >= tag.size()) return "";
+      if (tag[k] == '"' || tag[k] == '\'') {
+        size_t q = tag.find(tag[k], k + 1);
+        return tag.substr(k + 1, q == std::string::npos ? std::string::npos : q - k - 1);
+      }
+      size_t q = k;
+      while (q < tag.size() && tag[q] != ' ' && tag[q] != '>' && tag[q] != '/') ++q;
+      return tag.substr(k, q - k);
+    }
+    i += key.size();
+  }
+  return "";
+}
+
+// For <frameset> pages (litehtml cannot show frames) pick the frame that most likely holds the content.
+static std::string pick_frame(const std::string& html) {
+  std::string lo = lower(html);
+  size_t fs = lo.find("<frameset");
+  if (fs == std::string::npos) return "";
+  size_t body = lo.find("<body");
+  if (body != std::string::npos && body < fs) return "";
+  std::string best;
+  int bestScore = -1;
+  size_t i = fs;
+  while ((i = lo.find("<frame", i)) != std::string::npos) {
+    if (lo.compare(i, 9, "<frameset") == 0) { i += 9; continue; }
+    size_t e = lo.find('>', i);
+    if (e == std::string::npos) break;
+    std::string tag = html.substr(i, e - i), tl = lo.substr(i, e - i);
+    std::string src = tag_attr(tag, tl, "src");
+    std::string name = lower(tag_attr(tag, tl, "name"));
+    if (!src.empty()) {
+      int sc = 1;
+      const char* good[] = {"main", "body", "content", "right", "center", "page", NULL};
+      const char* bad[] = {"menu", "nav", "head", "left", "top", "banner", "side", NULL};
+      for (int k = 0; good[k]; ++k) if (name.find(good[k]) != std::string::npos) sc = 3;
+      for (int k = 0; bad[k]; ++k) if (name.find(bad[k]) != std::string::npos) sc = 0;
+      if (sc >= bestScore) { best = src; bestScore = sc; }
+    }
+    i = e;
+  }
+  return best;
+}
+
 class Container : public litehtml::document_container {
  public:
   std::string base, title, clicked;
@@ -955,8 +1120,22 @@ class Container : public litehtml::document_container {
   std::vector<int> pending;  // image ids waiting for download
   std::unordered_map<std::string, int> wcache;
   int css_count;
+  VarMap vars;
+  std::vector<litehtml::element::ptr> fields;               // text inputs / checkboxes (for overlay drawing)
+  std::map<const litehtml::element*, std::string> values;   // text typed by the user
+  std::map<const litehtml::element*, bool> checked;         // toggled checkboxes / radios
+  litehtml::element::ptr pending_input;
+  litehtml::uint_ptr overlay_font;
+  litehtml::font_metrics overlay_fm;
 
-  Container() : vw(360), vh(640), css_count(0) {}
+  Container() : vw(360), vh(640), css_count(0), overlay_font(0) {}
+
+  void clear_forms() {
+    fields.clear();
+    values.clear();
+    checked.clear();
+    pending_input.reset();
+  }
 
   void reset(const std::string& b, int w, int h) {
     base = b;
@@ -969,6 +1148,8 @@ class Container : public litehtml::document_container {
     pending.clear();
     wcache.clear();
     css_count = 0;
+    vars.clear();
+    clear_forms();
     JNIEnv* e = env();
     if (e) { e->CallVoidMethod(J.view, J.clearImages); clear_exc(e); }
   }
@@ -991,6 +1172,176 @@ class Container : public litehtml::document_container {
     image_index[url] = id;
     pending.push_back(id);
     return id;
+  }
+
+  // ---- forms (litehtml draws <input> as an empty box; typing is done through an Android dialog)
+  static std::string attr_of(const litehtml::element* el, const char* n) {
+    const char* a = el->get_attr(n);
+    return a ? std::string(a) : std::string();
+  }
+  static std::string tag_of(const litehtml::element* el) {
+    const char* t = el->get_tagName();
+    return t ? lower(t) : std::string();
+  }
+  static std::string field_type(const litehtml::element* el) {
+    std::string tag = tag_of(el);
+    if (tag == "textarea") return "textarea";
+    if (tag == "select") return "select";
+    std::string t = lower(attr_of(el, "type"));
+    if (tag == "button") return t.empty() ? "submit" : t;
+    return t.empty() ? "text" : t;
+  }
+  bool is_checked(const litehtml::element* el) const {
+    std::map<const litehtml::element*, bool>::const_iterator it = checked.find(el);
+    if (it != checked.end()) return it->second;
+    return el->get_attr("checked") != NULL;
+  }
+  std::string current_value(const litehtml::element* el) const {
+    std::map<const litehtml::element*, std::string>::const_iterator it = values.find(el);
+    if (it != values.end()) return it->second;
+    return field_type(el) == "textarea" ? std::string() : attr_of(el, "value");
+  }
+  static litehtml::element::ptr form_of(const litehtml::element::ptr& el) {
+    for (litehtml::element::ptr p = el->parent(); p; p = p->parent())
+      if (tag_of(p.get()) == "form") return p;
+    return litehtml::element::ptr();
+  }
+
+  void add_field(const litehtml::element::ptr& el) {
+    for (size_t i = 0; i < fields.size(); ++i) if (fields[i] == el) return;
+    if (fields.size() < 200) fields.push_back(el);
+  }
+
+  void collect_fields(const litehtml::document::ptr& d) {
+    const char* sels[] = {"input", "textarea", NULL};
+    for (int k = 0; sels[k]; ++k) {
+      litehtml::elements_vector v = d->root()->select_all(std::string(sels[k]));
+      for (size_t i = 0; i < v.size(); ++i) {
+        std::string t = field_type(v[i].get());
+        if (t == "hidden" || t == "image" || t == "file") continue;
+        add_field(v[i]);
+      }
+    }
+  }
+
+  std::string build_submit(const litehtml::element::ptr& form, const litehtml::element* submitter) {
+    std::string body;
+    const char* sels[] = {"input", "textarea", "select", "button", NULL};
+    for (int k = 0; sels[k]; ++k) {
+      litehtml::elements_vector v = form->select_all(std::string(sels[k]));
+      for (size_t i = 0; i < v.size(); ++i) {
+        const litehtml::element* el = v[i].get();
+        std::string name = attr_of(el, "name");
+        if (name.empty()) continue;
+        std::string t = field_type(el);
+        std::string val;
+        if (t == "submit" || t == "image" || t == "button" || t == "reset") {
+          if (el != submitter || t == "button" || t == "reset") continue;
+          val = attr_of(el, "value");
+        } else if (t == "checkbox" || t == "radio") {
+          if (!is_checked(el)) continue;
+          val = attr_of(el, "value");
+          if (val.empty()) val = "on";
+        } else if (t == "file") {
+          continue;
+        } else if (t == "select") {
+          litehtml::elements_vector opts = v[i]->select_all(std::string("option"));
+          bool found = false;
+          for (size_t o = 0; o < opts.size() && !found; ++o)
+            if (opts[o]->get_attr("selected")) { val = attr_of(opts[o].get(), "value"); found = true; }
+          if (!found && !opts.empty()) val = attr_of(opts[0].get(), "value");
+        } else {
+          val = current_value(el);
+        }
+        if (!body.empty()) body += '&';
+        body += url_encode(name) + "=" + url_encode(val);
+      }
+    }
+    bool post = lower(attr_of(form.get(), "method")) == "post";
+    std::string action = attr_of(form.get(), "action");
+    std::string url = resolve_url(base, action.empty() ? base : action);
+    if (post) return "submit\nPOST\n" + url + "\n" + body;
+    size_t q = url.find('?');
+    if (q != std::string::npos) url.erase(q);
+    size_t h = url.find('#');
+    if (h != std::string::npos) url.erase(h);
+    return "submit\nGET\n" + url + "?" + body + "\n";
+  }
+
+  // What a tap on a form control should do ("" = nothing).
+  std::string tap_result(const litehtml::element::const_ptr& over) {
+    litehtml::element::ptr cur = std::const_pointer_cast<litehtml::element>(over);
+    while (cur) {
+      std::string tag = tag_of(cur.get());
+      if (tag == "input" || tag == "textarea" || tag == "button" || tag == "select") break;
+      if (tag == "a") return "";
+      cur = cur->parent();
+    }
+    if (!cur) return "";
+    std::string t = field_type(cur.get());
+    if (t == "submit" || t == "image") {
+      litehtml::element::ptr form = form_of(cur);
+      return form ? build_submit(form, cur.get()) : std::string();
+    }
+    if (t == "checkbox") { checked[cur.get()] = !is_checked(cur.get()); add_field(cur); return ""; }
+    if (t == "radio") {
+      litehtml::element::ptr form = form_of(cur);
+      if (form) {
+        std::string name = attr_of(cur.get(), "name");
+        litehtml::elements_vector v = form->select_all(std::string("input"));
+        for (size_t i = 0; i < v.size(); ++i)
+          if (field_type(v[i].get()) == "radio" && attr_of(v[i].get(), "name") == name) { checked[v[i].get()] = false; add_field(v[i]); }
+      }
+      checked[cur.get()] = true;
+      add_field(cur);
+      return "";
+    }
+    if (t == "button" || t == "reset" || t == "hidden" || t == "file" || t == "select") return "";
+    pending_input = cur;
+    add_field(cur);
+    return "input\n" + t + "\n" + attr_of(cur.get(), "name") + "\n" + current_value(cur.get());
+  }
+
+  void draw_overlays(int scrollY) {
+    for (size_t i = 0; i < fields.size(); ++i) {
+      const litehtml::element* el = fields[i].get();
+      litehtml::position pl = el->get_placement();
+      if (pl.width <= 4 || pl.height <= 4) continue;
+      int x = pl.x, y = pl.y - scrollY;
+      if (y + pl.height < 0 || y > vh) continue;
+      std::string t = field_type(el);
+      if (t == "submit" || t == "button" || t == "reset") {
+        std::string label = attr_of(el, "value");
+        if (label.empty()) label = t == "submit" ? "Submit" : (t == "reset" ? "Reset" : "");
+        if (label.empty()) continue;
+        if (!overlay_font) overlay_font = create_font("sans-serif", 14, 400, litehtml::font_style_normal, 0, &overlay_fm);
+        if (!overlay_font) return;
+        int tw = text_width(label.c_str(), overlay_font);
+        clip(x, y, pl.width, pl.height);
+        draw_text(0, label.c_str(), overlay_font, litehtml::web_color(0, 0, 0),
+                  litehtml::position(x + (pl.width - tw) / 2, y + (pl.height - overlay_fm.height) / 2, tw, overlay_fm.height));
+        unclip();
+        continue;
+      }
+      if (t == "checkbox" || t == "radio") {
+        if (is_checked(el)) fill_rect((jint)0xFF000000, x + pl.width / 4, y + pl.height / 4, pl.width / 2 + 1, pl.height / 2 + 1);
+        continue;
+      }
+      std::string v = current_value(el);
+      if (v.empty()) continue;
+      if (t == "password") {
+        size_t n = 0;
+        for (size_t k = 0; k < v.size(); ++k) if (((unsigned char)v[k] & 0xC0) != 0x80) ++n;
+        v.clear();
+        for (size_t k = 0; k < n; ++k) v += "\xE2\x80\xA2";
+      }
+      if (!overlay_font) overlay_font = create_font("sans-serif", 14, 400, litehtml::font_style_normal, 0, &overlay_fm);
+      if (!overlay_font) return;
+      clip(x, y, pl.width, pl.height);
+      draw_text(0, v.c_str(), overlay_font, litehtml::web_color(0, 0, 0),
+                litehtml::position(x + 4, y + (pl.height - overlay_fm.height) / 2, pl.width, overlay_fm.height));
+      unclip();
+    }
   }
 
   // ---- fonts / text
@@ -1229,6 +1580,10 @@ class Container : public litehtml::document_container {
     }
     if (r.status != 200) return;
     text = r.body;
+    if (text.find("--") != std::string::npos || text.find("var(") != std::string::npos) {
+      css_collect_vars(text, vars);
+      text = css_apply_vars(text, vars);
+    }
     baseurl = full;
   }
 
@@ -1335,13 +1690,23 @@ static bool decode_to_utf8(JNIEnv* e, const std::string& data, const std::string
 static void build_document(const std::string& html, const std::string& base, int cssW, int cssH,
                            std::vector<std::pair<int, std::string> >& pending) {
   std::lock_guard<std::mutex> lk(g_mutex);
+  g_container.clear_forms();
   g_doc.reset();
   g_container.reset(base, cssW, cssH);
+  static const std::string master = std::string(litehtml::master_css) + kFormCss;
+  std::string src = html;
+  if (src.find("var(") != std::string::npos) {
+    html_collect_vars(src, g_container.vars);
+    src = css_apply_vars(src, g_container.vars);
+  } else {
+    html_collect_vars(src, g_container.vars);
+  }
   litehtml::document::ptr d =
-      litehtml::document::createFromString(html.c_str(), &g_container, litehtml::master_css, kUserCss);
+      litehtml::document::createFromString(src.c_str(), &g_container, master.c_str(), kUserCss);
   if (!d) return;
   d->render(cssW);
   g_doc = d;
+  g_container.collect_fields(d);
   for (size_t i = 0; i < g_container.pending.size(); ++i) {
     int id = g_container.pending[i];
     pending.push_back(std::make_pair(id, g_container.images[id].url));
@@ -1443,46 +1808,57 @@ JFUNC(jstring, nativeInit)(JNIEnv* e, jobject thiz, jbyteArray ca) {
 
 JFUNC(void, nativeSetGeneration)(JNIEnv*, jobject, jint gen) { g_cur_gen.store(gen); }
 
-JFUNC(void, nativeLoad)(JNIEnv* e, jobject, jstring jurl, jint cssW, jint cssH, jint gen) {
+JFUNC(void, nativeLoad)(JNIEnv* e, jobject, jstring jurl, jstring jbody, jint cssW, jint cssH, jint gen) {
   g_task_gen.store(gen);
   if (cancelled()) return;
   std::string url = jstring_to_utf8(e, jurl);
+  std::string method = "GET", postBody;
+  if (jbody) { method = "POST"; postBody = jstring_to_utf8(e, jbody); }
   j_progress(5);
 
-  Resp r;
-  std::string err;
   ProgFn prog = [](long long got, long long total) {
     int p = total > 0 ? (int)(10 + 40 * got / total) : 30;
     j_progress(p);
   };
-  bool ok = http_get(url, "text/html,application/xhtml+xml,text/plain;q=0.9,image/*;q=0.8,*/*;q=0.5",
-                     8 * 1024 * 1024, prog, r, err);
-  if (cancelled()) return;
-  j_progress(55);
+  std::string html, base;
+  for (int depth = 0;; ++depth) {
+    Resp r;
+    std::string err;
+    bool ok = http_get(url, "text/html,application/xhtml+xml,text/plain;q=0.9,image/*;q=0.8,*/*;q=0.5",
+                       8 * 1024 * 1024, prog, r, err, method, postBody);
+    if (cancelled()) return;
+    j_progress(55);
 
-  std::string html, base = ok ? r.url : url;
-  if (!ok) {
-    html = error_page(url, err);
-  } else {
-    std::string ct = lower(r.header("content-type"));
-    if (r.status >= 400 && r.body.empty()) {
-      char b[64];
-      snprintf(b, sizeof b, "HTTP error %d", r.status);
-      html = error_page(base, b);
-    } else if (starts_with(ct, "image/")) {
-      html = "<html><body><img src=\"" + html_escape(base) + "\"></body></html>";
-    } else if (ct.empty() || starts_with(ct, "text/html") || starts_with(ct, "application/xhtml") ||
-               starts_with(ct, "application/xml") || starts_with(ct, "text/xml")) {
-      if (!decode_to_utf8(e, r.body, ct, html)) html = error_page(base, "Could not decode page");
-    } else if (starts_with(ct, "text/")) {
-      std::string txt;
-      if (!decode_to_utf8(e, r.body, ct, txt)) txt = r.body;
-      html = "<html><body><pre>" + html_escape(txt) + "</pre></body></html>";
+    html.clear();
+    base = ok ? r.url : url;
+    if (!ok) {
+      html = error_page(url, err);
     } else {
-      html = error_page(base, "Unsupported content type: " + ct);
+      std::string ct = lower(r.header("content-type"));
+      if (r.status >= 400 && r.body.empty()) {
+        char b[64];
+        snprintf(b, sizeof b, "HTTP error %d", r.status);
+        html = error_page(base, b);
+      } else if (starts_with(ct, "image/")) {
+        html = "<html><body><img src=\"" + html_escape(base) + "\"></body></html>";
+      } else if (ct.empty() || starts_with(ct, "text/html") || starts_with(ct, "application/xhtml") ||
+                 starts_with(ct, "application/xml") || starts_with(ct, "text/xml")) {
+        if (!decode_to_utf8(e, r.body, ct, html)) html = error_page(base, "Could not decode page");
+      } else if (starts_with(ct, "text/")) {
+        std::string txt;
+        if (!decode_to_utf8(e, r.body, ct, txt)) txt = r.body;
+        html = "<html><body><pre>" + html_escape(txt) + "</pre></body></html>";
+      } else {
+        html = error_page(base, "Unsupported content type: " + ct);
+      }
     }
+    // frameset pages: litehtml has no frames, show the main frame instead
+    std::string fr = (ok && depth < 2) ? pick_frame(html) : std::string();
+    if (fr.empty()) break;
+    url = resolve_url(base, fr);
+    method = "GET";
+    postBody.clear();
   }
-  r.body.clear();
   j_progress(65);
 
   std::vector<std::pair<int, std::string> > pending;
@@ -1525,10 +1901,14 @@ JFUNC(jboolean, nativeDraw)(JNIEnv*, jobject, jint scrollY, jint w, jint h) {
   if (!lk.owns_lock() || !g_doc) return JNI_FALSE;
   litehtml::position clip(0, 0, w, h);
   g_doc->draw(0, 0, -scrollY, &clip);
+  g_container.draw_overlays(scrollY);
   return JNI_TRUE;
 }
 
-// A tap. Coordinates are CSS pixels. Returns the absolute URL of the tapped link or null.
+// A tap. Coordinates are CSS pixels. Returns null (nothing to do) or one of
+//   "link\n<absolute url>"
+//   "input\n<type>\n<name>\n<current value>"        (Java shows a text dialog)
+//   "submit\n<GET|POST>\n<url>\n<urlencoded body>"
 JFUNC(jstring, nativeClick)(JNIEnv* e, jobject, jint docX, jint docY, jint clientX, jint clientY) {
   std::unique_lock<std::mutex> lk(g_mutex, std::try_to_lock);
   if (!lk.owns_lock() || !g_doc) return NULL;
@@ -1536,8 +1916,22 @@ JFUNC(jstring, nativeClick)(JNIEnv* e, jobject, jint docX, jint docY, jint clien
   litehtml::position::vector redraw;
   g_doc->on_lbutton_down(docX, docY, clientX, clientY, redraw);
   g_doc->on_lbutton_up(docX, docY, clientX, clientY, redraw);
-  if (g_container.clicked.empty()) return NULL;
-  return new_jstring(e, g_container.clicked.c_str());
+  if (!g_container.clicked.empty()) return new_jstring(e, ("link\n" + g_container.clicked).c_str());
+  std::string r = g_container.tap_result(g_doc->get_over_element());
+  if (r.empty()) return NULL;
+  return new_jstring(e, r.c_str());
+}
+
+// The text dialog finished. Stores the value; optionally submits the form.
+JFUNC(jstring, nativeInputDone)(JNIEnv* e, jobject, jstring jval, jboolean submit) {
+  std::unique_lock<std::mutex> lk(g_mutex, std::try_to_lock);
+  if (!lk.owns_lock() || !g_doc || !g_container.pending_input) return NULL;
+  litehtml::element::ptr el = g_container.pending_input;
+  if (jval) g_container.values[el.get()] = jstring_to_utf8(e, jval);
+  if (!submit) return NULL;
+  litehtml::element::ptr form = Container::form_of(el);
+  if (!form) return NULL;
+  return new_jstring(e, g_container.build_submit(form, NULL).c_str());
 }
 
 JFUNC(jint, nativeContentHeight)(JNIEnv*, jobject) {
